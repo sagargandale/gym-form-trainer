@@ -69,6 +69,12 @@ object PoseGeometry {
 
     private const val MIN_VISIBILITY = 0.45f
 
+    /** Extra visibility the other side needs before the analyzer abandons its current side. */
+    private const val SIDE_SWITCH_MARGIN = 0.15
+
+    /** Landmarks may sit slightly outside the image; beyond this they're extrapolated guesses. */
+    private const val FRAME_EDGE_TOLERANCE = 0.02f
+
     /**
      * Returns the interior angle (0..180 degrees) at vertex [b] formed by segments b->a and b->c.
      */
@@ -119,7 +125,11 @@ object PoseGeometry {
      * Chooses whichever side of the body (left or right) has higher average landmark visibility
      * for the indices needed by an exercise.
      */
-    fun pickVisibleSide(landmarks: List<PosePoint>, useUpperOnly: Boolean = false): SideLandmarks {
+    fun pickVisibleSide(
+        landmarks: List<PosePoint>,
+        useUpperOnly: Boolean = false,
+        preferred: BodySide? = null
+    ): SideLandmarks {
         val leftIndices = if (useUpperOnly) {
             listOf(
                 LandmarkIndex.LEFT_SHOULDER,
@@ -154,7 +164,15 @@ object PoseGeometry {
         val leftScore = leftIndices.mapNotNull { landmarks.getOrNull(it)?.visibility }.average()
         val rightScore = rightIndices.mapNotNull { landmarks.getOrNull(it)?.visibility }.average()
 
-        return if (leftScore >= rightScore) {
+        // Hysteresis: when both sides are about equally visible, keep the previously chosen side so
+        // the analyzed limb doesn't flip frame-to-frame (which makes angles jump and can fake reps).
+        val useLeft = when {
+            preferred == BodySide.LEFT && leftScore >= rightScore - SIDE_SWITCH_MARGIN -> true
+            preferred == BodySide.RIGHT && rightScore >= leftScore - SIDE_SWITCH_MARGIN -> false
+            else -> leftScore >= rightScore
+        }
+
+        return if (useLeft) {
             SideLandmarks(
                 side = BodySide.LEFT,
                 shoulderIdx = LandmarkIndex.LEFT_SHOULDER,
@@ -181,7 +199,12 @@ object PoseGeometry {
         if (landmarks.size <= LandmarkIndex.RIGHT_FOOT_INDEX) return false
         return indices.all { idx ->
             val point = landmarks.getOrNull(idx) ?: return@all false
-            point.visibility >= MIN_VISIBILITY
+            point.visibility >= MIN_VISIBILITY && isInsideFrame(point)
         }
     }
+
+    /** True when a normalized landmark lies within the camera frame (with a small tolerance). */
+    fun isInsideFrame(point: PosePoint): Boolean =
+        point.x in -FRAME_EDGE_TOLERANCE..(1f + FRAME_EDGE_TOLERANCE) &&
+            point.y in -FRAME_EDGE_TOLERANCE..(1f + FRAME_EDGE_TOLERANCE)
 }

@@ -3,26 +3,31 @@ package com.gymform.trainer.biomechanics
 import com.gymform.trainer.pose.PoseFrame
 import com.gymform.trainer.pose.PosePoint
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 /**
- * Stateful real-time biomechanics analyzer supporting 6 muscle groups (30 exercises).
+ * Stateful real-time biomechanics analyzer supporting 6 muscle groups (60 exercises).
  * Evaluates form via parameterized movement patterns, smooths joint angles with EMA,
  * counts reps or isometric hold seconds, and generates targeted coaching cues.
  */
 class FormAnalyzer(
     initialExercise: ExerciseType = ExerciseType.PUSH_UP
 ) {
+    // Thread-safety: frames arrive on the MediaPipe result thread while exercise changes and
+    // resets come from the UI thread, so every public entry point is synchronized.
     private enum class RepPhase {
         IDLE,
         ACTIVE,
         PEAK_REACHED
     }
 
+    @Volatile
     var currentExercise: ExerciseType = initialExercise
         private set
 
     private var repCount = 0
+    private var cleanRepCount = 0
     private var repPhase = RepPhase.IDLE
     private var hadFormFaultInRep = false
     private var lastFeedbackMessage = ""
@@ -34,6 +39,13 @@ class FormAnalyzer(
     private var holdAccumulatedMs = 0L
     private var lastHoldTimestampMs: Long? = null
 
+    // Side locking, frame timing and tracking-loss bookkeeping
+    private var lockedSide: BodySide? = null
+    private var lastFrameTimestampMs: Long? = null
+    private var frameDtMs: Float = DEFAULT_FRAME_DT_MS
+    private var lastTrackedTimestampMs: Long? = null
+
+    @Synchronized
     fun setExercise(exercise: ExerciseType) {
         if (currentExercise != exercise) {
             currentExercise = exercise
@@ -41,8 +53,10 @@ class FormAnalyzer(
         }
     }
 
+    @Synchronized
     fun resetSession() {
         repCount = 0
+        cleanRepCount = 0
         repPhase = RepPhase.IDLE
         hadFormFaultInRep = false
         lastFeedbackMessage = ""
@@ -51,14 +65,27 @@ class FormAnalyzer(
         smoothedSecondaryAngle = null
         holdAccumulatedMs = 0L
         lastHoldTimestampMs = null
+        lockedSide = null
+        lastFrameTimestampMs = null
+        frameDtMs = DEFAULT_FRAME_DT_MS
+        lastTrackedTimestampMs = null
     }
 
+    @Synchronized
     fun analyze(frame: PoseFrame): FormAnalysisState {
+        updateFrameTiming(frame.timestampMs)
+        val state = analyzeFrame(frame)
+        noteTracking(state.bodyVisible, frame.timestampMs)
+        return state
+    }
+
+    private fun analyzeFrame(frame: PoseFrame): FormAnalysisState {
         if (frame.landmarks.isEmpty()) {
             lastHoldTimestampMs = null
             return FormAnalysisState(
                 exercise = currentExercise,
                 repCount = repCount,
+                cleanRepCount = cleanRepCount,
                 holdSeconds = (holdAccumulatedMs / 1000L).toInt(),
                 phaseLabel = "Searching...",
                 feedbackSeverity = FeedbackSeverity.INFO,
@@ -83,7 +110,7 @@ class FormAnalyzer(
     // 1. Push-Up Variants (Push-Up, Incline, Decline, Diamond)
     // -------------------------------------------------------------------------
     private fun analyzePushUpLine(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = false)
+        val side = pickSide(landmarks, useUpperOnly = false)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.elbowIdx, side.wristIdx, side.hipIdx, side.ankleIdx)) {
             return missingKeyJointsState("Show full body from side: shoulders to ankles")
         }
@@ -173,7 +200,7 @@ class FormAnalyzer(
     //     Skull Crusher, Shoulder Press, Arnold Press)
     // -------------------------------------------------------------------------
     private fun analyzePressLockout(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = true)
+        val side = pickSide(landmarks, useUpperOnly = true)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.elbowIdx, side.wristIdx, side.hipIdx)) {
             return missingKeyJointsState("Show hips, shoulders, elbows, and wrists")
         }
@@ -316,7 +343,7 @@ class FormAnalyzer(
     //     Bent-Over Row, Single-Arm Row, Pull-Up, Lat Pulldown, Upright Row)
     // -------------------------------------------------------------------------
     private fun analyzeCurlOrRow(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = true)
+        val side = pickSide(landmarks, useUpperOnly = true)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.elbowIdx, side.wristIdx, side.hipIdx)) {
             return missingKeyJointsState("Show shoulder, elbow, wrist, and hip")
         }
@@ -446,7 +473,7 @@ class FormAnalyzer(
     // 4. Arm Raise & Chest Fly Variants (Lateral Raise, Front Raise, DB Chest Fly)
     // -------------------------------------------------------------------------
     private fun analyzeArmRaiseOrFly(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = true)
+        val side = pickSide(landmarks, useUpperOnly = true)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.elbowIdx, side.wristIdx, side.hipIdx)) {
             return missingKeyJointsState("Show hips, shoulders, elbows, and wrists")
         }
@@ -530,7 +557,7 @@ class FormAnalyzer(
     // 5. Squat & Lunge Variants (Squat, Goblet Squat, Forward Lunge)
     // -------------------------------------------------------------------------
     private fun analyzeSquatOrLunge(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = false)
+        val side = pickSide(landmarks, useUpperOnly = false)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.hipIdx, side.kneeIdx, side.ankleIdx)) {
             return missingKeyJointsState("Show shoulders, hips, knees, and ankles")
         }
@@ -612,7 +639,7 @@ class FormAnalyzer(
     // 6. Hip Hinge (Romanian Deadlift)
     // -------------------------------------------------------------------------
     private fun analyzeHipHinge(landmarks: List<PosePoint>): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = false)
+        val side = pickSide(landmarks, useUpperOnly = false)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.hipIdx, side.kneeIdx, side.ankleIdx)) {
             return missingKeyJointsState("Show shoulders, hips, knees, and ankles")
         }
@@ -675,7 +702,7 @@ class FormAnalyzer(
     }
 
     private fun analyzeWallSit(landmarks: List<PosePoint>, timestampMs: Long): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = false)
+        val side = pickSide(landmarks, useUpperOnly = false)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.hipIdx, side.kneeIdx, side.ankleIdx)) {
             lastHoldTimestampMs = null
             return missingKeyJointsState("Show shoulders, hips, knees, and ankles")
@@ -740,7 +767,7 @@ class FormAnalyzer(
     }
 
     private fun analyzeSupermanHold(landmarks: List<PosePoint>, timestampMs: Long): FormAnalysisState {
-        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly = false)
+        val side = pickSide(landmarks, useUpperOnly = false)
         if (!PoseGeometry.areVisible(landmarks, side.shoulderIdx, side.hipIdx, side.ankleIdx)) {
             lastHoldTimestampMs = null
             return missingKeyJointsState("Lie sideways to camera: shoulders, hips, and ankles")
@@ -904,6 +931,7 @@ class FormAnalyzer(
                         message = cleanRepCue
                     }
                     repCount++
+                    if (!hadFormFaultInRep) cleanRepCount++
                     lastFeedbackMessage = message
                     lastSeverity = severity
                 } else if (faultActiveCue == null) {
@@ -1007,6 +1035,7 @@ class FormAnalyzer(
                         message = cleanRepCue
                     }
                     repCount++
+                    if (!hadFormFaultInRep) cleanRepCount++
                     lastFeedbackMessage = message
                     lastSeverity = severity
                 } else if (faultActiveCue == null) {
@@ -1023,6 +1052,7 @@ class FormAnalyzer(
         return FormAnalysisState(
             exercise = currentExercise,
             repCount = repCount,
+            cleanRepCount = cleanRepCount,
             holdSeconds = (holdAccumulatedMs / 1000L).toInt(),
             phaseLabel = outcome.phaseLabel,
             primaryAngleDeg = primaryAngle,
@@ -1039,6 +1069,7 @@ class FormAnalyzer(
         return FormAnalysisState(
             exercise = currentExercise,
             repCount = repCount,
+            cleanRepCount = cleanRepCount,
             holdSeconds = (holdAccumulatedMs / 1000L).toInt(),
             phaseLabel = "Adjust Camera",
             primaryAngleDeg = smoothedPrimaryAngle,
@@ -1050,19 +1081,62 @@ class FormAnalyzer(
     }
 
     private fun smoothPrimary(raw: Float): Float {
-        val next = smoothedPrimaryAngle?.let { prev ->
-            prev + EMA_ALPHA * (raw - prev)
-        } ?: raw
+        val next = smoothedPrimaryAngle?.let { prev -> prev + emaAlpha() * (raw - prev) } ?: raw
         smoothedPrimaryAngle = next
         return next
     }
 
     private fun smoothSecondary(raw: Float): Float {
-        val next = smoothedSecondaryAngle?.let { prev ->
-            prev + EMA_ALPHA * (raw - prev)
-        } ?: raw
+        val next = smoothedSecondaryAngle?.let { prev -> prev + emaAlpha() * (raw - prev) } ?: raw
         smoothedSecondaryAngle = next
         return next
+    }
+
+    /** Time-constant based EMA weight so smoothing behaves the same at 15, 30 or 60 FPS. */
+    private fun emaAlpha(): Float = 1f - exp(-frameDtMs / SMOOTHING_TAU_MS)
+
+    private fun updateFrameTiming(timestampMs: Long) {
+        val prev = lastFrameTimestampMs
+        frameDtMs = if (prev != null && timestampMs > prev) {
+            (timestampMs - prev).toFloat().coerceIn(MIN_FRAME_DT_MS, MAX_FRAME_DT_MS)
+        } else {
+            DEFAULT_FRAME_DT_MS
+        }
+        lastFrameTimestampMs = timestampMs
+    }
+
+    /**
+     * If the person leaves the frame mid-rep for long enough, abandon that rep. Otherwise a stale
+     * ACTIVE/PEAK phase could finish later as a phantom rep when they step back in.
+     */
+    private fun noteTracking(bodyVisible: Boolean, timestampMs: Long) {
+        if (bodyVisible) {
+            lastTrackedTimestampMs = timestampMs
+            return
+        }
+        val lastSeen = lastTrackedTimestampMs ?: return
+        if (timestampMs - lastSeen > LOST_TRACKING_RESET_MS) {
+            repPhase = RepPhase.IDLE
+            hadFormFaultInRep = false
+            smoothedPrimaryAngle = null
+            smoothedSecondaryAngle = null
+            lockedSide = null
+            lastTrackedTimestampMs = null
+        }
+    }
+
+    /**
+     * Picks the better-visible body side but sticks with the current side unless the other one is
+     * clearly better. Switching sides invalidates the smoothed angles, so they are reset.
+     */
+    private fun pickSide(landmarks: List<PosePoint>, useUpperOnly: Boolean): SideLandmarks {
+        val side = PoseGeometry.pickVisibleSide(landmarks, useUpperOnly, preferred = lockedSide)
+        if (lockedSide != null && lockedSide != side.side) {
+            smoothedPrimaryAngle = null
+            smoothedSecondaryAngle = null
+        }
+        lockedSide = side.side
+        return side
     }
 
     private fun computeScore(basePenalty: Int, severity: FeedbackSeverity): Int {
@@ -1075,6 +1149,11 @@ class FormAnalyzer(
     }
 
     companion object {
-        private const val EMA_ALPHA = 0.42f
+        /** ~0.42 EMA weight at a 50 ms frame interval, the value the original tuning used. */
+        private const val SMOOTHING_TAU_MS = 92f
+        private const val DEFAULT_FRAME_DT_MS = 50f
+        private const val MIN_FRAME_DT_MS = 1f
+        private const val MAX_FRAME_DT_MS = 250f
+        private const val LOST_TRACKING_RESET_MS = 1500L
     }
 }

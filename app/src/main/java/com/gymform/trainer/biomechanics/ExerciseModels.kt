@@ -492,6 +492,8 @@ enum class FeedbackSeverity {
 data class FormAnalysisState(
     val exercise: ExerciseType = ExerciseType.PUSH_UP,
     val repCount: Int = 0,
+    /** Reps completed with no form fault flagged along the way (subset of [repCount]). */
+    val cleanRepCount: Int = 0,
     val holdSeconds: Int = 0,
     val phaseLabel: String = "Position yourself in frame",
     val primaryAngleDeg: Float? = null,

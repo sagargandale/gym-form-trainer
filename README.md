@@ -13,7 +13,15 @@ An on-device Android fitness trainer built with **Kotlin**, **Jetpack Compose**,
 
 ## How to Build & Run
 
-1. Open `C:\Users\sgandale\.gemini\antigravity\scratch\GymFormTrainer` in Android Studio or build with Gradle.
+1. Open the project root in Android Studio (or build with Gradle).
 2. `app/build.gradle.kts` auto-downloads `pose_landmarker_lite.task` into `app/src/main/assets/` on first build (`downloadPoseModel`).
 3. Run unit tests: `gradle testDebugUnitTest`.
 4. Build & install on a connected device (`minSdk 24`): `gradle assembleDebug` then `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+
+## Analysis behavior
+
+- **Side locking:** the analyzer tracks one body side and only switches when the other side is clearly more visible, so angles don't jump between limbs.
+- **Frame-rate independent smoothing:** joint angles use a time-constant EMA, so behavior matches at 15, 30 or 60 FPS.
+- **Lost tracking:** if the body is out of frame for more than 1.5 s mid-rep, that rep is abandoned instead of counting later.
+- **In-frame check:** landmarks outside the camera image are treated as not visible.
+- **Clean reps:** `FormAnalysisState.cleanRepCount` counts reps with no flagged fault (a subset of `repCount`).

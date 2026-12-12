@@ -3,6 +3,7 @@ package com.gymform.trainer.biomechanics
 import com.gymform.trainer.pose.PoseFrame
 import com.gymform.trainer.pose.PosePoint
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -151,6 +152,154 @@ class FormAnalyzerTest {
             pikeState = analyzer.analyze(pushUpFrame(elbowAngleDeg = 130f, hipSagY = -0.25f, ts = 500L + idx * 50L))
         }
         assertEquals(FeedbackSeverity.INFO, pikeState.feedbackSeverity)
+    }
+
+    @Test
+    fun `side selection sticks to current side when visibility is close`() {
+        val pts = emptyPoseLandmarks()
+        // Right side marginally more visible than left, within the hysteresis margin.
+        listOf(
+            LandmarkIndex.LEFT_SHOULDER, LandmarkIndex.LEFT_ELBOW,
+            LandmarkIndex.LEFT_WRIST, LandmarkIndex.LEFT_HIP
+        ).forEach { pts[it] = pts[it].copy(visibility = 0.80f) }
+        listOf(
+            LandmarkIndex.RIGHT_SHOULDER, LandmarkIndex.RIGHT_ELBOW,
+            LandmarkIndex.RIGHT_WRIST, LandmarkIndex.RIGHT_HIP
+        ).forEach { pts[it] = pts[it].copy(visibility = 0.88f) }
+
+        val fresh = PoseGeometry.pickVisibleSide(pts, useUpperOnly = true)
+        assertEquals(BodySide.RIGHT, fresh.side)
+
+        val sticky = PoseGeometry.pickVisibleSide(pts, useUpperOnly = true, preferred = BodySide.LEFT)
+        assertEquals(BodySide.LEFT, sticky.side)
+    }
+
+    @Test
+    fun `side selection switches when the other side is clearly better`() {
+        val pts = emptyPoseLandmarks()
+        listOf(
+            LandmarkIndex.LEFT_SHOULDER, LandmarkIndex.LEFT_ELBOW,
+            LandmarkIndex.LEFT_WRIST, LandmarkIndex.LEFT_HIP
+        ).forEach { pts[it] = pts[it].copy(visibility = 0.30f) }
+
+        val side = PoseGeometry.pickVisibleSide(pts, useUpperOnly = true, preferred = BodySide.LEFT)
+        assertEquals(BodySide.RIGHT, side.side)
+    }
+
+    @Test
+    fun `smoothing responds the same regardless of frame rate`() {
+        fun angleAfterStep(frameIntervalMs: Long, frames: Int): Float {
+            val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+            var ts = 0L
+            repeat(30) {
+                analyzer.analyze(squatFrame(kneeAngleDeg = 175f, torsoLeanDeg = 10f, ts = ts))
+                ts += frameIntervalMs
+            }
+            var state = FormAnalysisState()
+            repeat(frames) {
+                state = analyzer.analyze(squatFrame(kneeAngleDeg = 90f, torsoLeanDeg = 10f, ts = ts))
+                ts += frameIntervalMs
+            }
+            return state.primaryAngleDeg ?: error("no angle")
+        }
+
+        // Both cover ~200 ms of wall-clock time after the step.
+        val at30fps = angleAfterStep(frameIntervalMs = 33L, frames = 6)
+        val at10fps = angleAfterStep(frameIntervalMs = 100L, frames = 2)
+        assertEquals(at30fps, at10fps, 2.5f)
+    }
+
+    @Test
+    fun `rep abandoned when tracking is lost mid rep does not count later`() {
+        val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+        var ts = 0L
+        repeat(6) { analyzer.analyze(squatFrame(175f, 10f, ts)); ts += 50 }
+        repeat(10) { analyzer.analyze(squatFrame(88f, 15f, ts)); ts += 50 }
+
+        // Person walks out of frame for 2 seconds.
+        repeat(40) {
+            analyzer.analyze(PoseFrame(emptyList(), 480, 640, ts))
+            ts += 50
+        }
+
+        var state = FormAnalysisState()
+        repeat(10) { state = analyzer.analyze(squatFrame(175f, 10f, ts)); ts += 50 }
+        assertEquals(0, state.repCount)
+    }
+
+    @Test
+    fun `brief tracking dropout does not discard an in-progress rep`() {
+        val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+        var ts = 0L
+        repeat(6) { analyzer.analyze(squatFrame(175f, 10f, ts)); ts += 50 }
+        repeat(10) { analyzer.analyze(squatFrame(88f, 15f, ts)); ts += 50 }
+
+        // ~300 ms dropout, well under the reset window.
+        repeat(6) {
+            analyzer.analyze(PoseFrame(emptyList(), 480, 640, ts))
+            ts += 50
+        }
+
+        var state = FormAnalysisState()
+        repeat(10) { state = analyzer.analyze(squatFrame(175f, 10f, ts)); ts += 50 }
+        assertEquals(1, state.repCount)
+    }
+
+    @Test
+    fun `clean rep count excludes reps with flagged form faults`() {
+        val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+        var ts = 0L
+        fun hold(knee: Float, lean: Float, frames: Int): FormAnalysisState {
+            var st = FormAnalysisState()
+            repeat(frames) { st = analyzer.analyze(squatFrame(knee, lean, ts)); ts += 50 }
+            return st
+        }
+
+        hold(175f, 10f, 6)
+        hold(88f, 15f, 10)
+        val afterClean = hold(175f, 10f, 10)
+        assertEquals(1, afterClean.repCount)
+        assertEquals(1, afterClean.cleanRepCount)
+
+        hold(88f, 55f, 10) // too much forward lean at the bottom
+        val afterFaulty = hold(175f, 10f, 10)
+        assertEquals(2, afterFaulty.repCount)
+        assertEquals(1, afterFaulty.cleanRepCount)
+    }
+
+    @Test
+    fun `landmarks outside the camera frame are treated as not visible`() {
+        val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+        val inFrame = squatFrame(kneeAngleDeg = 175f, torsoLeanDeg = 10f, ts = 0L)
+        assertTrue(analyzer.analyze(inFrame).bodyVisible)
+
+        val pts = inFrame.landmarks.toMutableList()
+        pts[LandmarkIndex.LEFT_ANKLE] = pts[LandmarkIndex.LEFT_ANKLE].copy(y = 1.4f)
+        val state = FormAnalyzer(ExerciseType.SQUAT).analyze(inFrame.copy(landmarks = pts))
+        assertFalse(state.bodyVisible)
+    }
+
+    @Test
+    fun `analyzer tolerates concurrent frames and exercise changes`() {
+        val analyzer = FormAnalyzer(ExerciseType.SQUAT)
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val frames = Thread {
+            try {
+                repeat(5000) { i ->
+                    analyzer.analyze(squatFrame(if (i % 2 == 0) 175f else 90f, 10f, i * 33L))
+                }
+            } catch (t: Throwable) { failure.set(t) }
+        }
+        val switcher = Thread {
+            try {
+                repeat(2000) { i ->
+                    analyzer.setExercise(if (i % 2 == 0) ExerciseType.WALL_SIT else ExerciseType.SQUAT)
+                    analyzer.resetSession()
+                }
+            } catch (t: Throwable) { failure.set(t) }
+        }
+        frames.start(); switcher.start(); frames.join(); switcher.join()
+        assertEquals(null, failure.get())
     }
 
     private fun emptyPoseLandmarks(): MutableList<PosePoint> =

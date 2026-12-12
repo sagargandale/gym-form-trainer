@@ -13,6 +13,7 @@ import java.util.Locale
 class VoiceCoach(context: Context) {
 
     private var tts: TextToSpeech? = null
+    @Volatile
     private var isReady = false
 
     @Volatile
@@ -33,6 +34,7 @@ class VoiceCoach(context: Context) {
         }
     }
 
+    @Synchronized
     fun onAnalysisUpdate(
         repCount: Int,
         holdSeconds: Int,
@@ -79,6 +81,7 @@ class VoiceCoach(context: Context) {
         }
     }
 
+    @Synchronized
     fun resetTracking() {
         lastSpokenCue = ""
         lastCueTimeMs = 0L
